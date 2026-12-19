@@ -67,10 +67,7 @@ Collision_Geometries :: struct {
     // Parallel to indexed_triangle_positions; each entry is in source triangle
     // order, not the BVH's reordered order. Empty entries mean default concrete.
     triangle_materials: [..] [] Surface_Material;
-    // Imported trigger meshes that should be drawn but must not participate in
-    // movement, ray tests, navigation, or the CharacterVirtual collision mesh.
-    // Jump pads and teleporters use their authored trigger mesh as their
-    // visible surface.
+    // Caller-retained geometry excluded from collision queries and character meshes.
     visual_only_indexed_triangle_positions : [..] Indexed_Triangle_Positions;
     aabbs : [..] AABB;
     kinematic_grid: Kinematic_Collision_Grid;
@@ -317,19 +314,42 @@ build_character_virtual_collision_mesh :: (
         character_virtual_global_mesh.node_count);
 }
 
-is_imported_map_trigger_name :: (name: string) -> bool {
-    return begins_with(name, "Jump_Pad.{") ||
-           begins_with(name, "Teleporter.{") ||
-           begins_with(name, "King_Of_The_Hill_Point.{") ||
-           begins_with(name, "Capture_Point.{") ||
-           begins_with(name, "Capture_The_Flag_Team_A_Flag_Zone.{") ||
-           begins_with(name, "Capture_The_Flag_Team_B_Flag_Zone.{");
+// Import decisions are supplied by the caller; names have no built-in meaning.
+Collision_Import_Classification :: struct {
+    include_in_collision := true;
+    include_in_character_mesh := true;
+    retain_non_colliding_geometry := false;
 }
 
-is_visible_imported_map_trigger_name :: (name: string) -> bool {
-    return begins_with(name, "Jump_Pad.{") ||
-           begins_with(name, "Teleporter.{");
+Collision_Import_Classifier :: #type (name: string) -> Collision_Import_Classification;
+
+#scope_file
+classify_collision_import :: (name: string, classifier: Collision_Import_Classifier) -> Collision_Import_Classification {
+    if classifier != null return classifier(name);
+    return .{};
 }
+
+append_collision_import :: (
+    map: *Collision_Geometries, geometry: Indexed_Triangle_Positions,
+    classification: Collision_Import_Classification, materials: [] Surface_Material = .[],
+) {
+    if classification.include_in_collision {
+        if !classification.include_in_character_mesh {
+            array_add(*map.character_virtual_excluded_geometry_indices, map.indexed_triangle_positions.count);
+        }
+        array_add(*map.aabbs, create_aabb_from_positions(geometry.positions));
+        array_add(*map.indexed_triangle_positions, geometry);
+        if materials.count > 0 {
+            while map.triangle_materials.count < map.indexed_triangle_positions.count - 1 array_add(*map.triangle_materials, .{});
+            array_add(*map.triangle_materials, materials);
+        }
+    } else {
+        if classification.retain_non_colliding_geometry array_add(*map.visual_only_indexed_triangle_positions, geometry);
+        else { owned := geometry; deinit(*owned); }
+        if materials.data != null free(materials.data);
+    }
+}
+#scope_export
 
 obj_object_to_indexed_triangle_positions :: (obj_data: *Obj_Data, obj_object: *Obj_Object) -> Indexed_Triangle_Positions {
     itp: Indexed_Triangle_Positions;
@@ -351,11 +371,11 @@ obj_object_to_indexed_triangle_positions :: (obj_data: *Obj_Data, obj_object: *O
     return itp;
 }
 
-convert_obj_to_indexed_triangle_positions :: (obj_data: *Obj_Data) -> [..] Indexed_Triangle_Positions {
+convert_obj_to_indexed_triangle_positions :: (obj_data: *Obj_Data, classify_geometry: Collision_Import_Classifier = null) -> [..] Indexed_Triangle_Positions {
     results: [..] Indexed_Triangle_Positions;
     
     for *obj_object : obj_data.all_objects {
-        if is_imported_map_trigger_name(obj_object.name) continue;
+        if !classify_collision_import(obj_object.name, classify_geometry).include_in_collision continue;
 
         itp := obj_object_to_indexed_triangle_positions(obj_data, obj_object);
         array_add(*results, itp);
@@ -365,38 +385,26 @@ convert_obj_to_indexed_triangle_positions :: (obj_data: *Obj_Data) -> [..] Index
 }
 
 load_in_collision_geometry_from_obj :: (
-    map : *Collision_Geometries,
-    map_obj_path : string,
+    map: *Collision_Geometries,
+    map_obj_path: string,
     progress_callback: Collision_Load_Progress_Proc = null,
-    progress_context: *void = null
+    progress_context: *void = null,
+    root_transform: Matrix4 = Matrix4_Identity,
+    classify_geometry: Collision_Import_Classifier = null,
 ) {
-
     collision_report_load_progress(progress_callback, progress_context);
     obj_data := load_obj(map_obj_path);
-    collision_report_load_progress(progress_callback, progress_context);
-    itps := convert_obj_to_indexed_triangle_positions(*obj_data);
+    defer deinit(*obj_data);
+    for *p: obj_data.all_positions p.* = transform_point(root_transform, p.*);
 
-    for itps {
+    for *object: obj_data.all_objects {
         collision_report_load_progress(progress_callback, progress_context);
-        array_add(*map.aabbs, create_aabb_from_positions(it.positions));
-        array_add(*map.indexed_triangle_positions, it);
+        classification := classify_collision_import(object.name, classify_geometry);
+        if !classification.include_in_collision && !classification.retain_non_colliding_geometry continue;
+        geometry := obj_object_to_indexed_triangle_positions(*obj_data, object);
+        if geometry.positions.count == 0 || geometry.indices.count == 0 { deinit(*geometry); continue; }
+        append_collision_import(map, geometry, classification);
     }
-
-    for *obj_object : obj_data.all_objects {
-        collision_report_load_progress(progress_callback, progress_context);
-        if !is_visible_imported_map_trigger_name(obj_object.name) continue;
-
-        itp := obj_object_to_indexed_triangle_positions(*obj_data, obj_object);
-        if itp.positions.count > 0 && itp.indices.count > 0 {
-            array_add(*map.visual_only_indexed_triangle_positions, itp);
-        } else {
-            deinit(*itp);
-        }
-    }
-
-    array_free(itps);
-
-    deinit(*obj_data);
     build_character_virtual_collision_mesh(map, map_obj_path, progress_callback, progress_context);
 }
 
@@ -453,7 +461,8 @@ load_in_collision_geometry_from_gltf_node_recursive :: (
     node_index: int,
     parent_transform: Matrix4,
     progress_callback: Collision_Load_Progress_Proc = null,
-    progress_context: *void = null
+    progress_context: *void = null,
+    classify_geometry: Collision_Import_Classifier = null,
 ) {
     if node_index < 0 || node_index >= gltf.all_nodes.count return;
     collision_report_load_progress(progress_callback, progress_context);
@@ -461,35 +470,20 @@ load_in_collision_geometry_from_gltf_node_recursive :: (
     node := *gltf.all_nodes[node_index];
     transform := parent_transform * gltf_node_local_transform(node);
 
-    is_trigger := is_imported_map_trigger_name(node.name);
-    is_visible_trigger := is_visible_imported_map_trigger_name(node.name);
-    // Control-point meshes are physical platforms, drawn by the mode's
-    // ownership overlay rather than the static scene renderer.
-    is_control_point := begins_with(node.name,"Capture_Point.{");
-    if !is_trigger || is_visible_trigger || is_control_point {
+    classification := classify_collision_import(node.name, classify_geometry);
+    if classification.include_in_collision || classification.retain_non_colliding_geometry {
         materials: [..] Surface_Material;
-        itp := gltf_node_to_indexed_triangle_positions(gltf, node, transform, *materials);
-        if itp.positions.count > 0 && itp.indices.count > 0 {
-            if is_visible_trigger {
-                array_add(*map.visual_only_indexed_triangle_positions, itp);
-                array_free(materials);
-            } else {
-                if begins_with(node.name, "No_Character_Virtual_Collision_") {
-                    array_add(*map.character_virtual_excluded_geometry_indices, map.indexed_triangle_positions.count);
-                }
-                array_add(*map.aabbs, create_aabb_from_positions(itp.positions));
-                array_add(*map.indexed_triangle_positions, itp);
-                while map.triangle_materials.count < map.indexed_triangle_positions.count - 1 array_add(*map.triangle_materials, .{});
-                array_add(*map.triangle_materials, materials);
-            }
+        geometry := gltf_node_to_indexed_triangle_positions(gltf, node, transform, *materials);
+        if geometry.positions.count > 0 && geometry.indices.count > 0 {
+            append_collision_import(map, geometry, classification, materials);
         } else {
-            deinit(*itp);
+            deinit(*geometry);
             array_free(materials);
         }
     }
 
     for node.children {
-        load_in_collision_geometry_from_gltf_node_recursive(map, gltf, it, transform, progress_callback, progress_context);
+        load_in_collision_geometry_from_gltf_node_recursive(map, gltf, it, transform, progress_callback, progress_context, classify_geometry);
     }
 }
 
@@ -497,7 +491,9 @@ load_in_collision_geometry_from_gltf :: (
     map : *Collision_Geometries,
     map_gltf_path : string,
     progress_callback: Collision_Load_Progress_Proc = null,
-    progress_context: *void = null
+    progress_context: *void = null,
+    root_transform: Matrix4 = Matrix4_Identity,
+    classify_geometry: Collision_Import_Classifier = null,
 ) {
     collision_report_load_progress(progress_callback, progress_context);
     gltf := load_gltf(map_gltf_path);
@@ -507,11 +503,11 @@ load_in_collision_geometry_from_gltf :: (
     scene := get_default_scene(*gltf);
     if scene {
         for scene.root_nodes {
-            load_in_collision_geometry_from_gltf_node_recursive(map, *gltf, it, Matrix4_Identity, progress_callback, progress_context);
+            load_in_collision_geometry_from_gltf_node_recursive(map, *gltf, it, root_transform, progress_callback, progress_context, classify_geometry);
         }
     } else {
         for i: 0..gltf.all_nodes.count - 1 {
-            load_in_collision_geometry_from_gltf_node_recursive(map, *gltf, i, Matrix4_Identity, progress_callback, progress_context);
+            load_in_collision_geometry_from_gltf_node_recursive(map, *gltf, i, root_transform, progress_callback, progress_context, classify_geometry);
         }
     }
     build_character_virtual_collision_mesh(map, map_gltf_path, progress_callback, progress_context);
@@ -521,12 +517,14 @@ load_in_collision_geometry_from_model :: (
     map : *Collision_Geometries,
     map_path : string,
     progress_callback: Collision_Load_Progress_Proc = null,
-    progress_context: *void = null
+    progress_context: *void = null,
+    root_transform: Matrix4 = Matrix4_Identity,
+    classify_geometry: Collision_Import_Classifier = null,
 ) {
     if ends_with(map_path, ".gltf") {
-        load_in_collision_geometry_from_gltf(map, map_path, progress_callback, progress_context);
+        load_in_collision_geometry_from_gltf(map, map_path, progress_callback, progress_context, root_transform, classify_geometry);
     } else {
-        load_in_collision_geometry_from_obj(map, map_path, progress_callback, progress_context);
+        load_in_collision_geometry_from_obj(map, map_path, progress_callback, progress_context, root_transform, classify_geometry);
     }
 }
 
